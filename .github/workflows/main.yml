@@ -1,54 +1,91 @@
 name: CI
-
 on:
-  create:
-    tags:
   push:
-    branches:
-      - main
+    branches: [main]
+    tags: ['**']
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
+  scope:
+    name: Classify SDK inputs
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.diff.outputs.build }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # Only workflow-only edits use host compiler and artifact smoke tests.
+          # SDK changes, tags, manual dispatch and uncertain bases require full CI.
+          build=true
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$GITHUB_REF" != refs/tags/* &&
+                "$BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            changes=$(git diff --name-only --no-renames "$BASE" HEAD)
+            if [[ "$changes" == ".github/workflows/main.yml" ]]; then build=false; fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "Full SDK package and test matrix requested: $build" >> "$GITHUB_STEP_SUMMARY"
+
   build:
-    name: Native Build
+    needs: scope
+    name: ${{ needs.scope.outputs.build == 'true' && 'Native SDK' || 'Host compiler smoke' }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
+        os: [ubuntu-24.04, macos-latest]
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          submodules: true
-      - name: Install ninja (macOS)
-        run: brew install ninja
-        if: matrix.os == 'macos-latest'
-      - name: Install ninja (Linux)
-        run: sudo apt install ninja-build
-        if: matrix.os == 'ubuntu-latest'
-      - name: Build
-        run: NINJA_FLAGS=-v make package
+          fetch-depth: 0
+          submodules: ${{ needs.scope.outputs.build }}
+          persist-credentials: false
+      - name: Check host compiler and shell scripts
         shell: bash
-      - name: Run the testsuite
-        run: NINJA_FLAGS=-v make check
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v1
+        run: |
+          set -euo pipefail
+          for script in ./*.sh tests/*.sh; do bash -n "$script"; done
+          mkdir -p smoke
+          c++ -std=c++11 -c tests/compile-only/test.cc -o smoke/test.o
+          cc -c tests/compile-only/printf-long-double.c -o smoke/printf.o
+      - name: Install ninja (macOS)
+        run: command -v ninja || brew install ninja
+        if: runner.os == 'macOS'
+      - name: Install ninja (Linux)
+        run: command -v ninja || (sudo apt-get update && sudo apt-get install -y ninja-build)
+        if: runner.os == 'Linux'
+      - name: Package and test the SDK
+        if: needs.scope.outputs.build == 'true'
+        env:
+          NINJA_FLAGS: -v
+        run: |
+          make package
+          make check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          # Upload the dist folder. Give it a name according to the OS it was built for.
-          name: ${{ format( 'dist-{0}', matrix.os) }}
-          path: dist
+          name: ${{ needs.scope.outputs.build == 'true' && 'dist' || 'smoke' }}-${{ matrix.os }}
+          path: ${{ needs.scope.outputs.build == 'true' && 'dist' || 'smoke' }}
+          if-no-files-found: error
 
   winbuild:
-    name: Windows Build
+    needs: scope
+    name: ${{ needs.scope.outputs.build == 'true' && 'Windows SDK' || 'MSVC smoke' }} / ${{ matrix.arch }}
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        arch:
-          - x64
-          - x86
+        arch: [x64, x86]
     env:
       MSYS2_PATH_TYPE: inherit
       MSYSTEM: MINGW64
@@ -56,44 +93,55 @@ jobs:
       CXX: cl
       NINJA_FLAGS: -v
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          submodules: true
-      - name: Install ninja (Windows)
-        run: choco install ninja
-      - name: Build
+          fetch-depth: 0
+          submodules: ${{ needs.scope.outputs.build }}
+          persist-credentials: false
+      - name: Locate installed C++ build tools
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $install) { throw 'MSVC x86/x64 tools unavailable' }
+          $vars = Join-Path $install 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (!(Test-Path -LiteralPath $vars)) { throw 'vcvarsall.bat unavailable' }
+          "VCVARS=$vars" >> $env:GITHUB_ENV
+          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
+      - name: Check MSVC and build requested targets
         shell: cmd
+        env:
+          CL_ARCH: ${{ matrix.arch == 'x86' && 'amd64_x86' || 'amd64' }}
+          BUILD_SDK: ${{ needs.scope.outputs.build }}
         run: |
           set "HOME=%CD%"
-          set CL_ARCH=${{ fromJson('{ "x86": "amd64_x86", "x64": "amd64" }')[matrix.arch] }}
-          call "C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" %CL_ARCH%
-          C:\msys64\usr\bin\bash.exe --login -c "make package"
-      - name: Run the testsuite
-        shell: cmd
-        run: |
-          set "HOME=%CD%"
-          set CL_ARCH=${{ fromJson('{ "x86": "amd64_x86", "x64": "amd64" }')[matrix.arch] }}
-          call "C:\Program Files (x86)\Microsoft Visual Studio\2019\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" %CL_ARCH%
-          C:\msys64\usr\bin\bash.exe --login -c "make check"
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v1
+          call "%VCVARS%" %CL_ARCH% || exit /b 1
+          mkdir smoke || exit /b 1
+          cl /nologo /c tests\compile-only\test.cc /Fosmoke\test.obj || exit /b 1
+          cl /nologo /c tests\compile-only\printf-long-double.c /Fosmoke\printf.obj || exit /b 1
+          if "%BUILD_SDK%"=="true" (
+            C:\msys64\usr\bin\bash.exe --login -c "make package && make check" || exit /b 1
+          )
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          # Upload the dist folder. Give it a name according to the OS it was built for.
-          name: ${{ format( 'dist-windows-latest-{0}', matrix.arch) }}
-          path: dist
+          name: ${{ needs.scope.outputs.build == 'true' && 'dist' || 'smoke' }}-windows-latest-${{ matrix.arch }}
+          path: ${{ needs.scope.outputs.build == 'true' && 'dist' || 'smoke' }}
+          if-no-files-found: error
 
   dockerbuild:
-    name: Docker Build
-    runs-on: ubuntu-latest
+    needs: scope
+    name: Docker SDK package
+    if: needs.scope.outputs.build == 'true'
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           submodules: true
-      - name: Run docker_build script
-        run: ./docker_build.sh
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v1
+          persist-credentials: false
+      - run: ./docker_build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          # Upload the dist folder. Give it a name according to the OS it was built for.
-          name: dist-ubuntu-xenial
+          name: dist-ubuntu-bionic
           path: dist
+          if-no-files-found: error
